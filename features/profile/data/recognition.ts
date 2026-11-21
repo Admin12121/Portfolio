@@ -2,6 +2,20 @@ import type { RecognitionEntry } from "../types/recognition";
 
 const AWARDS: RecognitionEntry[] = [
   {
+    key: "bsides-ctf-arena-2026",
+    date: "2026-08",
+    award: {
+      title: "BSides CTF Arena 2026",
+      organizer: "BSides Kathmandu",
+      organizerURL: "https://bsidesktm.com/",
+      organizerLogoURL: "/images/bside-kathmandu.svg",
+      prize: "Second Runner-Up",
+      grade: "Team Sudo_Siblings",
+      teamURL: "https://sudo-siblings.vercel.app",
+      // referenceLink: "https://lnkd.in/p/gS4FGQz6",
+    },
+  },
+  {
     key: "pentesternepals13thanniversaryctf",
     date: "2026-08",
     award: {
@@ -21,7 +35,7 @@ const AWARDS: RecognitionEntry[] = [
     award: {
       title: "KAVACH CTF 2026",
       organizer: "Yeti Cyber Operations",
-      organizerLogoURL: "https://media.licdn.com/dms/image/v2/D4D0BAQEwrW7nR-BEWA/company-logo_200_200/B4DZfuYNfDG8AI-/0/1752051017366/yetisec_logo?e=1794441600&v=beta&t=_QHnkg0VmVqERQ8CyPAPNAxzJQvjIsBL4Y7_yu_uC6w",
+      organizerLogoURL: "/images/kavach.png",
       organizerURL: "https://www.yeticyberops.com.np/",
       prize: "First Runner-Up",
       grade: "Team Sudo_Siblings",
@@ -49,7 +63,7 @@ const AWARDS: RecognitionEntry[] = [
     award: {
       title: "Netanix CTF 2026",
       organizer: "Softwarica College of IT and E-commerce",
-      organizerLogoURL: "https://netanixctf.com/logo.svg",
+      organizerLogoURL: "/images/netanix.svg",
       organizerURL: "https://softwarica.edu.np",
       prize: "Winner",
       grade: "Team Sudo_Siblings",
