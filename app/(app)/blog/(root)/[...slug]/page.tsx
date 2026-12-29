@@ -216,10 +216,6 @@ export default async function Page(props: PageProps<"/blog/[...slug]">) {
               }}
             />
           </div>
-          <InlineTOC
-            className="sticky max-w-xs w-full top-20 max-h-[calc(100dvh-6rem)] pr-1"
-            items={toc}
-          />
         </div>
       </article>
       <Separator />

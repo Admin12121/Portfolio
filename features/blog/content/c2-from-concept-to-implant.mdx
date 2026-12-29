@@ -1,0 +1,278 @@
+---
+title: Command and Control, from Concept to Implant
+description: A transparent write-up of Venom - a Discord-controlled Rust implant for Windows. Transport, architecture, persistence, operator protocol, evasion, and the detection engineering done against it.
+author: admin12121
+date: 2026-11-27
+createdAt: 2026-11-27
+updatedAt: 2026-11-27
+---
+
+<Callout type="warning">
+This write-up is published for authorized security research and education only.
+</Callout>
+
+Most C2 projects are built to look dangerous. **Venom** - the implant in this write-up is called **NovaSync**, from the repository `Admin12121/venom` — was built to be *looked at*. It is a Discord-controlled implant for Windows written in Rust, and every design decision in it is documented, measured, and stated with its limitations attached.
+
+That last part is the point. The project uses three status words throughout, and this post keeps them:
+
+- **impl** — present in the code
+- **part** — present with a stated limit
+- **abs** — deliberately absent
+
+Nothing here claims a bypass that was not observed. Here is what the tool does, how, and what it signals.
+
+## The transport: a gateway, not a beacon
+
+NovaSync holds **one Discord gateway WebSocket** and sends nothing until a command arrives. No announce, no hello, no beacon — idle means one ~41 s heartbeat frame on an existing socket, no HTTP. A beacon is the loudest tell an implant can produce, so the transport was chosen to never send one.
+
+The first design did not use Discord at all. It used GitHub issues as a pull-only task queue: repository = operation, issue = task, comment = result stream, label `done` = closed loop. It worked, and it was replaced after measuring — every host polling every minute dominated the traffic budget (a 50-host fleet burns 3,000 of the 5,000 req/h before any real work), and every interaction had a hard one-minute floor.
+
+| property | GitHub polling | Discord gateway |
+| --- | --- | --- |
+| idle traffic | one request per host per minute | one heartbeat per ~41 s |
+| task latency | poll interval | sub-second |
+| rate budget | 5,000/h | ~5 messages / 5 s per channel |
+| push | no | yes |
+
+<Mermaid
+  chart={`
+flowchart LR
+    D["Discord gateway WSS"] -->|MESSAGE_CREATE| A["Implant dispatcher"]
+    A -->|job object + timeout| P["Child process"]
+    P -->|output| A
+    A -->|reply + reference| D
+    A -.->|429 retry_after| D
+`}
+/>
+
+The costs are real, and handled explicitly:
+
+- **Write bucket.** About one message per second per channel, so a 30-host roster reply drains over roughly 30 seconds. The client honours `retry_after` on 429 and reposts — nothing is lost.
+- **Single lane.** One channel is one lane; the mitigation is a second app + guild per group, which doubles the bucket.
+- **Recognisability.** `discord.com` is a *known* C2 domain, so the design leans on blend rather than customisation: no beacon, natural message shapes, daytime activity windows.
+
+## The shape of the implant
+
+| artefact | role | lifetime | fingerprint |
+| --- | --- | --- | --- |
+| `learninghub.exe` | stager and CLI | seconds when a DLL is beside it; resident only if alone | unsigned exe, no window |
+| `NovaSync.dll` | the agent | resident, hosted by `rundll32.exe` | unsigned image inside a signed host |
+
+The exe copies the DLL into a hidden per-user directory, hides it, registers auto-start, and spawns the host through `rundll32 "…NovaSync.dll,Start"` — then exits. From that moment the visible process is `rundll32.exe`: signed Microsoft binary, no window, Task Manager shows a familiar name. It is T1218.011, a documented LOLBin, and so common that its presence alone is weak evidence.
+
+Two implementation traps were hit and fixed along the way:
+
+1. **The space split.** `rundll32` cuts its first argument at the first space, and Wine does not honour the surrounding quotes. The fix: resolve the 8.3 short form whenever the install path contains a space.
+2. **The respawn loop.** The loaded module path arrives in short form while the install path is long, so a plain string compare relaunches the host forever. The fix: compare by volume serial + file index, not by string.
+
+A real field failure taught a third lesson: the installer once chose the target kind (exe vs dll) from the *running* file instead of the *source*, copied DLL bytes onto a `.exe` name, and nothing could ever start it. Kind now comes from the source, never from what is currently executing.
+
+### Process model
+
+Four threads, with the rule that a panicking command must never take the agent down:
+
+| thread | job | can die without killing the agent |
+| --- | --- | --- |
+| dispatcher | targeting, allowlist, kill/sleep, queue | no |
+| worker | one command at a time, `catch_unwind` per command | a panic is contained and reported |
+| net | gateway session, REST fallback | reconnects on its own |
+| heartbeat | writes `alive_ts` every 15 s | yes |
+
+Children run inside a **job object** with `KILL_ON_JOB_CLOSE`, a 180-second wall clock, and a 256 KiB output cap. The job handle survives across commands, so a second `!kill` still finds the tree — one handle for the whole process tree, no orphans, ever.
+
+### State and the death breadcrumb
+
+State is one DPAPI-protected blob in the hidden directory: identity, bindings, operator settings, the resume cursor, liveness markers. Nothing leaves the host unless asked — no IP at boot, no roster line, no heartbeat message. The only network writes are task answers.
+
+The interesting piece is the **death breadcrumb**. A process killed by an EDR leaves no trace by default — so before every command the worker writes `last=<cmd>`, the heartbeat writes `alive_ts` every 15 s, and a clean exit clears the slate. At the next start, the deltas become a diagnosis: `DIED after <cmd>, Ns gap` and `LAST EXIT unclean` in `!status`. A silent kill becomes a readable event.
+
+A `Global\` mutex keeps one agent per session — losing the race is not an error: the loser exits silently rather than producing a second host that answers every task twice.
+
+## Install and persistence
+
+<Mermaid
+  chart={`
+flowchart TD
+    A["exe start"] --> B{"sibling DLL?"}
+    B -->|yes| C["target = NovaSync.dll"]
+    B -->|no| D["target = NovaSync.exe"]
+    C --> E["hidden dir under %LOCALAPPDATA%"]
+    D --> E
+    E --> F["copy image, hidden attribute, timestomp"]
+    F --> G["HKCU Run value, 8.3 host path"]
+    G --> H["relaunch host, parent exits"]
+`}
+/>
+
+| artefact | purpose | why this one |
+| --- | --- | --- |
+| `%LOCALAPPDATA%\NovaSync Labs\NovaSync\NovaSync.dll` | resident image | per-user, writable without elevation, plausible vendor-shaped path |
+| hidden attribute | keep Explorer quiet | free; a per-user hidden directory is unremarkable |
+| timestamps cloned from `kernel32.dll` | break "new file" sorting | one of the oldest files on any install |
+| `HKCU\…\CurrentVersion\Run\NovaSync` | auto-start at logon | no elevation, no service, no admin prompt |
+
+Rejected on purpose: a Startup `.lnk` (three artefacts to keep in sync), a service (elevation, a visible entry), a WMI subscription (heavily logged, slow to set up). The install is idempotent — the copy is skipped unless the source is newer, and the relaunch is skipped when the running module *is* the target.
+
+An opt-in `!watchdog` adds a scheduled task registered under `\Microsoft\Windows\NovaSync\NovaSync`, where it hides among Microsoft tasks. The mutex is what makes Run key and watchdog coexist safely: whichever fires second exits without a second answer stream.
+
+What a defender finds first, in order: the Run value (one line, trivial to enumerate), the hidden directory (`dir /a:h`), and an unsigned DLL loaded by `rundll32.exe` from a user-writable path (image-load telemetry). All of that is *presence*, not *behaviour* — behaviorally the install is boring by design: no service creation, no task storm, no registry spray.
+
+
+## The operator protocol
+
+The operator side of an implant is a language. If it is ambiguous, the fleet answers twice — or worse, on the wrong host. NovaSync's surface is deliberately small: one addressing verb, one execution verb, five state words, and a fixed output contract.
+
+### Addressing: no implicit broadcast
+
+Every task names its targets. Resolution is local — each agent decides only whether it is in the set, and **no match is silence, never a guess**.
+
+```text
+!agents [filter] [--stale]      roster: id - tag - user@host - state - seen
+!on b1b                         focus on one device
+!on b1b,c3d <line>              one-off on a list (focus unchanged)
+!on all <line>                  fleet; destructive needs all!
+!on *fin* <line>                glob over tag/host      -b1b excludes
+!group finance b1b,c3d          saved set, used as @finance
+```
+
+Focus works like a shell's working directory: it makes the next twenty commands short, and every answer still prints `id@HOST`, so a stale focus is visible in every reply.
+
+### Execution tiers
+
+One verb, flags choose the mechanics:
+
+```text
+!run <line>              builtin, else PowerShell for cmdlet shape, else own shell
+!run --shell <line>      own shell:  | ; && || > >> < %VAR%
+!run --cmd <line>        cmd /c <line>
+!run --psh <line>        hidden PowerShell
+!run --ps2 <line>        PowerShell v2 (no AMSI)
+!run --exec <prog> [a]   direct spawn
+```
+
+The **own shell** is the quiet piece. `cmd.exe` is a known parent with a known command line — every task would become a `cmd /c` child with telemetry. The own shell implements pipes, sequencing, redirection, variable expansion and cmd-style aliases in-process, and runs builtins (`ls`, `cat`, `whoami`, `env`, `ps`, …) with no child at all. Command lines therefore often exist only in the agent's own memory.
+
+Children get three quieting measures: the recorded parent is spoofed to `explorer.exe` via `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`, pipes are inherited only (no temp files, no console), and the job object bounds everything.
+
+Output is a fixed contract: every answer is headed `id@HOST` (fan-out adds `· 2/3`), footed with the tier that ran it, fenced as text, capped at the last 30 lines unless `--full`, and chunked at 1700 characters with anything larger landing as a file. Answers are Discord replies to their task, so delayed fleet answers stay under the question.
+
+Destructive verbs refuse plain `all` — `!on all exit` answers with an error and runs nothing until the operator sends `!on all! exit` or confirms with `--dry`. And `!status` starts with the `DIED after <cmd>` line when the previous process was killed, so a half-finished task is always visible.
+
+## Evasion, honestly
+
+Fourteen technique families exist in the wild. Here is the tool's honest scorecard — read the status before the prose, because several of these are partial, and calling them implemented would be wrong.
+
+| # | technique | status |
+| --- | --- | --- |
+| 1 | AMSI interference | **impl** |
+| 2 | ETW tampering | **impl** |
+| 3 | User-mode unhooking | abs |
+| 4 | Direct / indirect syscalls | part |
+| 5 | Process hollowing | abs |
+| 6 | Reflective loading | abs |
+| 7 | DLL sideloading | abs |
+| 8 | API hashing / dynamic resolution | part |
+| 9 | Packing and encryption | part |
+| 10 | BYOVD | abs |
+| 11 | Security-service tampering | part |
+| 12 | Anti-VM / anti-sandbox | part |
+| 13 | Bootkit / UEFI | abs |
+| 14 | C2 traffic concealment | part |
+
+**The two that are fully real.** AMSI: five bytes at `amsi!AmsiScanBuffer` replaced with `mov eax, 0x80070057; ret` — returning `E_INVALIDARG` makes the host treat the scan as *failed* rather than clean, and the usual host behaviour on scan failure is to run the content anyway. ETW: `ntdll!EtwEventWrite` stubbed with `xor eax, eax; ret` — success, no event written. What still sees through both: the patches are five-byte islands in pages that should match the on-disk DLLs, child processes inherit nothing until patched too, and **ETW-TI is untouched** because kernel-generated events do not pass through `EtwEventWrite`.
+
+**The one that matters most by its absence.** Unhooking. EDRs place jumps at the start of hot `ntdll` exports; restoring clean prologues from disk would remove them — and this project does **not** do it. The consequence is specific: the AMSI and ETW patches above are installed *through hooked wrappers*, which means they are themselves observed while being written. The direct-syscall layer (part) exists — SSNs parsed from the on-disk `ntdll` — but covers one call, so kernel callbacks and ETW-TI see every operation regardless of how it was entered.
+
+**The quiet ones.** `sandbox_score` counts uptime under 10 minutes, a small screen, low RAM, few CPUs, and usernames like `sandbox`; a score of 2 or more keeps the agent asleep in 5-minute steps with **zero traffic** — a sandbox that runs the file for two minutes sees nothing but a dead process. Traffic concealment (part) is TLS through WinHTTP with the system proxy, no beacon, jittered replies, and a 01:00-07:00 silence window where the socket is closed and the agent sleeps — a NDR looking for periodic beacons sees nothing, though the domain is still `discord.com`.
+
+The summary, honestly: two implemented, six partial — most sharing one hole, the patches run through hooked wrappers — and six absent. Four of the absent ones (hollowing, reflective loading, sideloading, BYOVD) are exactly what a memory-capable EDR is built to catch. That is not an apology; it is the point of writing the table down.
+
+## Built to be found
+
+The detection work attacks the tool with the same source it runs. The behavioural fingerprints worth hunting:
+
+| # | behaviour | query sketch |
+| --- | --- | --- |
+| 1 | `rundll32.exe` whose command line contains `,Start` and an `AppData\Local` DLL | process creation: image ends `rundll32.exe` AND cmdline matches `AppData\Local.*,Start` |
+| 2 | that DLL is unsigned and loaded from a hidden dir | image load: unsigned AND path under `\Users\*\AppData\` |
+| 3 | HKCU Run value pointing at `rundll32` with a short path | registry: Run value data matches `rundll32.*~` |
+| 4 | a process holding a Discord gateway socket for hours | netflow: `gateway.discord.gg` duration over 1 h |
+| 5 | no traffic for hours, then a burst | netflow: silence over 4 h followed by over 10 messages/min |
+| 6 | children whose parent is `explorer.exe` but which were started by a non-shell | parent explorer + grandparent rundll32 |
+
+A five-minute presence sweep with no EDR at all:
+
+```powershell title="presence sweep"
+reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v NovaSync
+dir /a:h "%LOCALAPPDATA%\NovaSync Labs\NovaSync"
+Get-CimInstance Win32_Process -Filter "Name='rundll32.exe'" |
+    Where-Object CommandLine -match ',Start' | Select ProcessId, CommandLine
+Get-NetTCPConnection -OwningProcess <pid> | Select RemoteAddress, RemotePort
+```
+
+The best experiment needs three builds: **normal**, `--selftest` (evasion skipped), and evasion-only. Run each against the same task set, record the `DIED` line and the Defender event log, and the build that dies tells you *which family of sensor is responsible*:
+
+| dies in | reading | next step |
+| --- | --- | --- |
+| all three | file or signature verdict | sign, change hashes, repack |
+| evasion builds only | memory scan of the patches | unhook + route patches through the syscall layer |
+| after `!psh` / `!screenshot` only | behavioural | narrow the child, split the task |
+
+Scored as an adversary, the whole picture fits in seven rows:
+
+| layer | score | note |
+| --- | --- | --- |
+| static file | weak | unsigned, plaintext imports; UPX makes it different, not better |
+| execution | medium | signed host, but an odd command line and path |
+| script inspection | strong in-process | AMSI/ETW stubbed; children unprotected |
+| memory | weak | patched pages, unsigned image, no unhook, no reflective load |
+| kernel | weak | no driver; callbacks see everything |
+| network | medium | no beacon, but one recognisable domain and long flows |
+| resilience | medium | Run + optional task, DIED breadcrumb |
+
+The build ladder, ranked by how many rows each step moves: **unhook + route the patches through the syscall layer**, then a **reflective loader**, then a **restart supervisor**, and finally **signing** — the only single change that flips the static and reputation rows at once.
+
+## Update chain and rollback
+
+An implant that cannot be updated is a one-shot. An implant that updates carelessly is a remote code execution bug with your name on it. The chain has six gates, and each exists for a reason:
+
+| gate | stops |
+| --- | --- |
+| `https://` only | plaintext substitution on the wire |
+| larger than 64 KiB | a truncated download or an HTML error page |
+| PE32+ x64 | 32-bit or shellcode confusion |
+| kind must match the running kind | a DLL replacing an exe — the classic brick |
+| HMAC-SHA256 over the bytes | a wrong or modified file, even from the right host |
+| rename to `.old` + pending flag | a build that cannot start |
+
+After the swap, the new build must **check in twice** before the pending flag clears: one successful start proves nothing, two means it reached the network and completed a task cycle. If the second start is still pending, the agent renames the new image to `.bad`, restores `.old`, tells the channel `update failed to check in, rolled back`, and restarts. `!rollback` does the same manually for a build that starts but misbehaves.
+
+The limits are stated, not hidden: the HMAC key is **shared across the build**, so one reverse-engineer can sign for the whole fleet; there is no version monotonicity, so an older signed build can be replayed; and HMAC proves the builder, not the publisher.
+
+## Build, secrets and the size budget
+
+Rust pinned at `1.97.1`, target `x86_64-pc-windows-gnu`, cross-built from Linux. `build.rs` generates a fresh 16-byte XOR key wrapping `TOKEN`, `GUILD`, `CHANNEL` and the update HMAC key on every build — the token cannot be `strings`-read out of the file, and each build's bytes differ slightly. Pin `BUILD_KEY` when two builds must be byte-identical.
+
+| profile | exe | DLL | trade |
+| --- | --- | --- | --- |
+| default (`opt-level=z`, fat LTO, strip) | 685,568 | 1,715,712 | per-command panic containment kept |
+| small (`panic=abort`) | 611,840 | 1,623,552 | a panicking command takes the host down |
+| small + UPX | 291,840 | 612,352 | heuristic AV trigger, unpacked memory |
+
+Two measured reductions landed in the default build and cost nothing at runtime: replacing the `png`/`flate2` dependency stack with a ~70-line PNG writer (−212 KB), and dropping three unused `windows`-crate features (−179 KB).
+
+The honest conclusion about size: smaller is faster to transfer and slightly less conspicuous in a listing — it does **not** change a verdict. Signing is the only step in the whole project that changes both the static and reputation rows at once, and it costs money and an identity check, not code.
+
+## What the tool teaches
+
+**Idle silence beats idle latency.** The single best property of the transport is that nothing is sent until a command arrives — giving up the beacon cost only a one-minute interaction floor, and bought invisibility while idle.
+
+**The levers are independent.** A packer does nothing for memory scans; an AMSI patch does nothing for a hooked `CreateProcessW`. That is why the evasion table refuses to call any single item "the bypass" — and why detections should target *immutable constraints* rather than avoidable implementation details.
+
+**Honesty is the feature.** The `impl / part / abs` convention exists because a security tool that overstates its own capabilities teaches the wrong lessons to both audiences. The absent rows are exactly what a memory-capable EDR is built to catch, and writing that down is worth more than hiding it.
+
+**A kill is an event, not a mystery.** The heartbeat, the `last=<cmd>` breadcrumb and the `DIED after` line turn silent EDR kills into readable diagnostics — on both sides of the fence.
+
+<Callout type="error">
+Venom/NovaSync is for authorized lab environments only.
+</Callout>
